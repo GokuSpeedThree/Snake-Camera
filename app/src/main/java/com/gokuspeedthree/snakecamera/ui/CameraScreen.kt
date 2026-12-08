@@ -1,15 +1,19 @@
 package com.gokuspeedthree.snakecamera.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -47,17 +51,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInParent
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -77,6 +88,9 @@ import kotlin.math.roundToInt
 
 private val Accent = Color(0xFF7BE495)
 
+/** Every control fades between states instead of popping. */
+private const val FADE_MS = 150
+
 private fun zoomValueLabel(ratio: Float, mm: Int): String =
     String.format(Locale.US, "%.1fx (%dmm)", ratio, mm)
 
@@ -93,7 +107,7 @@ private fun shutterValueLabel(nanoseconds: Long): String {
     if (nanoseconds >= 1_000_000_000L) {
         return String.format(Locale.US, "%.1fs", nanoseconds / 1_000_000_000.0)
     }
-    return "1/${(1_000_000_000.0 / nanoseconds.toDouble()).roundToInt()}"
+    return "1/${(1_000_000_000.0 / nanoseconds.toDouble()).roundToInt().coerceAtLeast(1)}"
 }
 
 @Composable
@@ -115,7 +129,7 @@ fun CameraScreen(audioEnabled: Boolean) {
         val message = controller.errorMessage
         if (message != null) {
             snackbarHostState.showSnackbar(message)
-            controller.errorMessage = null
+            controller.clearError()
         }
     }
 
@@ -127,7 +141,8 @@ fun CameraScreen(audioEnabled: Boolean) {
         AndroidView(
             factory = { ctx ->
                 PreviewView(ctx).apply {
-                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                    // 4:3 sensor framing stays uncropped, like a native camera app.
+                    scaleType = PreviewView.ScaleType.FIT_CENTER
                     implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                 }
             },
@@ -160,8 +175,8 @@ fun CameraScreen(audioEnabled: Boolean) {
             )
             AnimatedVisibility(
                 visible = showAdjustments,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
+                enter = expandVertically() + fadeIn(tween(FADE_MS)),
+                exit = shrinkVertically() + fadeOut(tween(FADE_MS))
             ) {
                 AdjustmentsPanel(controller = controller)
             }
@@ -178,18 +193,21 @@ fun CameraScreen(audioEnabled: Boolean) {
         ) {
             AnimatedVisibility(
                 visible = controller.proEnabled,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
+                enter = expandVertically() + fadeIn(tween(FADE_MS)),
+                exit = shrinkVertically() + fadeOut(tween(FADE_MS))
             ) {
                 ProPanel(controller = controller)
             }
 
-            if (!controller.isRecording) {
-                Spacer(modifier = Modifier.height(10.dp))
-                ZoomPill(
-                    controller = controller,
-                    modifier = Modifier.align(Alignment.CenterHorizontally)
-                )
+            AnimatedVisibility(
+                visible = !controller.isRecording,
+                enter = fadeIn(tween(FADE_MS)) + expandVertically(),
+                exit = fadeOut(tween(FADE_MS)) + shrinkVertically()
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    ZoomPill(controller = controller)
+                }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -235,29 +253,43 @@ private fun TopControls(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        val flashIcon = when (controller.flashMode) {
-            ImageCapture.FLASH_MODE_ON -> Icons.Filled.FlashOn
-            ImageCapture.FLASH_MODE_AUTO -> Icons.Filled.FlashAuto
-            else -> Icons.Filled.FlashOff
+        Crossfade(
+            targetState = controller.flashMode,
+            animationSpec = tween(FADE_MS),
+            label = "flashIcon"
+        ) { flashMode ->
+            val icon = when (flashMode) {
+                ImageCapture.FLASH_MODE_ON -> Icons.Filled.FlashOn
+                ImageCapture.FLASH_MODE_AUTO -> Icons.Filled.FlashAuto
+                else -> Icons.Filled.FlashOff
+            }
+            RoundIconButton(
+                icon = icon,
+                contentDescription = "Toggle flash",
+                tint = if (flashMode == ImageCapture.FLASH_MODE_OFF) Color.White else Accent,
+                onClick = { controller.cycleFlash() }
+            )
         }
-        RoundIconButton(
-            icon = flashIcon,
-            contentDescription = "Toggle flash",
-            tint = if (controller.flashMode == ImageCapture.FLASH_MODE_OFF) Color.White else Accent,
-            onClick = { controller.cycleFlash() }
-        )
 
         Row(verticalAlignment = Alignment.CenterVertically) {
+            val proBackground by animateColorAsState(
+                targetValue = if (controller.proEnabled) Accent else Color.Black.copy(alpha = 0.45f),
+                animationSpec = tween(FADE_MS),
+                label = "proBackground"
+            )
+            val proText by animateColorAsState(
+                targetValue = if (controller.proEnabled) Color.Black else Color.White.copy(alpha = 0.85f),
+                animationSpec = tween(FADE_MS),
+                label = "proText"
+            )
             Text(
                 text = "PRO",
-                color = if (controller.proEnabled) Color.Black else Color.White.copy(alpha = 0.85f),
+                color = proText,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
-                    .background(
-                        if (controller.proEnabled) Accent else Color.Black.copy(alpha = 0.45f)
-                    )
+                    .background(proBackground)
                     .border(
                         1.dp,
                         Color.White.copy(alpha = 0.35f),
@@ -267,14 +299,24 @@ private fun TopControls(
                     .padding(horizontal = 14.dp, vertical = 7.dp)
             )
             Spacer(modifier = Modifier.width(10.dp))
-            if (controller.isRecording) {
-                RecordingTimer(seconds = controller.recordingSeconds)
-            } else {
-                Text(
-                    text = if (controller.lensFacing == CameraSelector.LENS_FACING_FRONT) "Front" else "Back",
-                    color = Color.White.copy(alpha = 0.85f),
-                    fontSize = 13.sp
-                )
+            Crossfade(
+                targetState = controller.isRecording,
+                animationSpec = tween(FADE_MS),
+                label = "facingOrTimer"
+            ) { recording ->
+                if (recording) {
+                    RecordingTimer(seconds = controller.recordingSeconds)
+                } else {
+                    Text(
+                        text = if (controller.lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                            "Front"
+                        } else {
+                            "Back"
+                        },
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 13.sp
+                    )
+                }
             }
         }
 
@@ -307,8 +349,11 @@ private fun AdjustmentsPanel(controller: SnakeCameraController) {
             ) {
                 if (controller.exposureRange.last > controller.exposureRange.first) {
                     Slider(
-                        value = controller.exposureIndex.toFloat(),
-                        onValueChange = { controller.applyExposure(it.toInt()) },
+                        value = controller.exposureIndex.toFloat().coerceIn(
+                            controller.exposureRange.first.toFloat(),
+                            controller.exposureRange.last.toFloat()
+                        ),
+                        onValueChange = { controller.applyExposure(it.roundToInt()) },
                         valueRange = controller.exposureRange.first.toFloat()..
                             controller.exposureRange.last.toFloat(),
                         steps = (controller.exposureRange.last - controller.exposureRange.first - 1)
@@ -353,14 +398,21 @@ private fun SliderRow(
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(text = label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-        Text(text = valueLabel, color = Accent, fontSize = 13.sp)
+        Crossfade(
+            targetState = valueLabel,
+            animationSpec = tween(FADE_MS),
+            label = "sliderValue"
+        ) {
+            Text(text = it, color = Accent, fontSize = 13.sp)
+        }
     }
     content()
 }
 
 /**
- * Samsung style zoom pill: tap a stop or drag sideways for continuous zoom. The value chip
- * always shows the equivalent focal length next to the ratio, e.g. "1.0x (24mm)".
+ * Samsung style zoom pill. The whole ruler is one gesture surface: drag sideways and the zoom
+ * tracks your finger speed (a full sweep crosses the whole range), or tap a stop to ease to it.
+ * The value chip always shows the equivalent focal length, e.g. "1.0x (24mm)".
  */
 @Composable
 private fun ZoomPill(
@@ -368,62 +420,116 @@ private fun ZoomPill(
     modifier: Modifier = Modifier
 ) {
     var dragging by remember { mutableStateOf(false) }
+    var trackWidth by remember { mutableIntStateOf(1) }
+    val tabBounds = remember { mutableStateMapOf<Float, Rect>() }
 
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(
-            text = zoomValueLabel(controller.zoomRatio, controller.zoomEquivalentMm),
-            color = if (dragging) Accent else Color.White,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(Color.Black.copy(alpha = 0.45f))
-                .padding(horizontal = 10.dp, vertical = 4.dp)
-        )
+        Crossfade(
+            targetState = zoomValueLabel(controller.zoomRatio, controller.zoomEquivalentMm),
+            animationSpec = tween(FADE_MS),
+            label = "zoomValue"
+        ) { label ->
+            Text(
+                text = label,
+                color = if (dragging) Accent else Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
         Spacer(modifier = Modifier.height(6.dp))
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(50))
                 .background(Color.Black.copy(alpha = 0.38f))
-                .pointerInput(controller) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { dragging = true },
-                        onDragEnd = { dragging = false },
-                        onDragCancel = { dragging = false }
-                    ) { change, dragAmount ->
-                        change.consume()
-                        controller.zoomExponential(dragAmount)
-                    }
-                }
-                .padding(horizontal = 6.dp, vertical = 5.dp)
+                .padding(horizontal = 4.dp, vertical = 5.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                controller.zoomStops.forEach { stop ->
-                    val selected = abs(controller.zoomRatio - stop) < 0.06f
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(if (selected) Color.White else Color.Transparent)
-                            .clickable { controller.applyZoom(stop) }
-                            .padding(horizontal = 12.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            text = zoomStopLabel(stop),
-                            color = if (selected) Color.Black else Color.White.copy(alpha = 0.92f),
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                        )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .onSizeChanged { trackWidth = it.width.coerceAtLeast(1) }
+                    .pointerInput(controller) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            var moved = false
+                            var travelled = 0f
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                val dx = change.positionChange().x
+                                if (dx != 0f) {
+                                    travelled += dx
+                                    if (!moved && abs(travelled) > viewConfiguration.touchSlop) {
+                                        moved = true
+                                        dragging = true
+                                    }
+                                    if (moved) {
+                                        controller.zoomByDrag(dx / trackWidth)
+                                        change.consume()
+                                    }
+                                }
+                            }
+                            dragging = false
+                            if (!moved) {
+                                tabBounds.entries
+                                    .firstOrNull { it.value.contains(down.position) }
+                                    ?.let { controller.stepZoom(it.key) }
+                            }
+                        }
                     }
+            ) {
+                controller.zoomStops.forEach { stop ->
+                    ZoomStopTab(
+                        stop = stop,
+                        selected = abs(controller.zoomRatio - stop) < 0.06f,
+                        onBounds = { rect -> tabBounds[stop] = rect }
+                    )
                 }
             }
         }
     }
 }
 
-/** Pro controls: physical lens, white balance, ISO and shutter speed. */
+@Composable
+private fun ZoomStopTab(
+    stop: Float,
+    selected: Boolean,
+    onBounds: (Rect) -> Unit
+) {
+    val background by animateColorAsState(
+        targetValue = if (selected) Color.White else Color.Transparent,
+        animationSpec = tween(FADE_MS),
+        label = "stopBackground"
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (selected) Color.Black else Color.White.copy(alpha = 0.92f),
+        animationSpec = tween(FADE_MS),
+        label = "stopText"
+    )
+    Text(
+        text = zoomStopLabel(stop),
+        color = textColor,
+        fontSize = 12.sp,
+        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+        modifier = Modifier
+            .onGloballyPositioned { coordinates -> onBounds(coordinates.boundsInParent()) }
+            .clip(RoundedCornerShape(50))
+            .background(background)
+            .padding(horizontal = 12.dp, vertical = 5.dp)
+    )
+}
+
+/** Pro controls: physical lens, white balance, ISO, shutter speed and exposure. */
 @Composable
 private fun ProPanel(controller: SnakeCameraController) {
     Surface(
@@ -436,7 +542,7 @@ private fun ProPanel(controller: SnakeCameraController) {
         Column(
             modifier = Modifier
                 .padding(horizontal = 14.dp, vertical = 12.dp)
-                .heightIn(max = 268.dp)
+                .heightIn(max = 264.dp)
                 .verticalScroll(rememberScrollState())
         ) {
             // Lens switching
@@ -499,7 +605,7 @@ private fun ProPanel(controller: SnakeCameraController) {
                 }
             }
             Slider(
-                value = controller.whiteBalanceKelvin.toFloat(),
+                value = controller.whiteBalanceKelvin.toFloat().coerceIn(2000f, 9000f),
                 onValueChange = { controller.applyWhiteBalance(it.roundToInt()) },
                 valueRange = 2000f..9000f,
                 enabled = controller.manualWhiteBalanceSupported,
@@ -511,19 +617,21 @@ private fun ProPanel(controller: SnakeCameraController) {
                 label = "ISO",
                 value = if (controller.isoManual) controller.isoValue.toString() else "Auto",
                 auto = !controller.isoManual,
-                autoEnabled = controller.manualExposureSupported,
+                autoEnabled = controller.isoSupported,
                 onToggleAuto = { controller.setIsoAuto() }
             )
-            Slider(
-                value = controller.isoValue.toFloat().coerceIn(
-                    controller.isoRange.first.toFloat(),
-                    controller.isoRange.last.toFloat()
-                ),
-                onValueChange = { controller.applyIso(it.roundToInt()) },
-                valueRange = controller.isoRange.first.toFloat()..controller.isoRange.last.toFloat(),
-                enabled = controller.manualExposureSupported,
-                modifier = Modifier.height(32.dp)
-            )
+            if (controller.isoSupported && controller.isoRange.last > controller.isoRange.first) {
+                Slider(
+                    value = controller.isoValue.toFloat().coerceIn(
+                        controller.isoRange.first.toFloat(),
+                        controller.isoRange.last.toFloat()
+                    ),
+                    onValueChange = { controller.applyIso(it.roundToInt()) },
+                    valueRange = controller.isoRange.first.toFloat()..
+                        controller.isoRange.last.toFloat(),
+                    modifier = Modifier.height(32.dp)
+                )
+            }
 
             // Shutter speed
             ProHeader(
@@ -534,25 +642,55 @@ private fun ProPanel(controller: SnakeCameraController) {
                     "Auto"
                 },
                 auto = !controller.shutterManual,
-                autoEnabled = controller.manualExposureSupported,
+                autoEnabled = controller.shutterSupported,
                 onToggleAuto = { controller.setShutterAuto() }
             )
-            val minNs = controller.shutterRange.first.toDouble().coerceAtLeast(1.0)
-            val maxNs = controller.shutterRange.last.toDouble().coerceAtLeast(minNs + 1.0)
-            val fraction = (ln(controller.shutterNs.toDouble() / minNs) / ln(maxNs / minNs))
-                .toFloat()
-                .coerceIn(0f, 1f)
-            Slider(
-                value = fraction,
-                onValueChange = { percent ->
-                    val nanoseconds =
-                        minNs * (maxNs / minNs).pow(percent.toDouble())
-                    controller.applyShutter(nanoseconds.toLong())
+            if (controller.shutterSupported && controller.shutterRange.last > controller.shutterRange.first) {
+                val minNs = controller.shutterRange.first.toDouble()
+                val maxNs = controller.shutterRange.last.toDouble()
+                val ratio = (maxNs / minNs).coerceAtLeast(1.0001)
+                val fraction = (ln(
+                    (controller.shutterNs.toDouble().coerceIn(minNs, maxNs)) / minNs
+                ) / ln(ratio))
+                    .toFloat()
+                    .coerceIn(0f, 1f)
+                Slider(
+                    value = fraction,
+                    onValueChange = { percent ->
+                        val nanoseconds = minNs * ratio.pow(percent.toDouble())
+                        controller.applyShutter(nanoseconds.toLong())
+                    },
+                    valueRange = 0f..1f,
+                    modifier = Modifier.height(32.dp)
+                )
+            }
+
+            // Exposure compensation
+            ProHeader(
+                label = "EV",
+                value = if (controller.exposureIndex >= 0) {
+                    "+${controller.exposureIndex}"
+                } else {
+                    controller.exposureIndex.toString()
                 },
-                valueRange = 0f..1f,
-                enabled = controller.manualExposureSupported,
-                modifier = Modifier.height(32.dp)
+                auto = controller.exposureIndex == 0,
+                autoEnabled = controller.exposureRange.last > controller.exposureRange.first,
+                onToggleAuto = { controller.applyExposure(0) }
             )
+            if (controller.exposureRange.last > controller.exposureRange.first) {
+                Slider(
+                    value = controller.exposureIndex.toFloat().coerceIn(
+                        controller.exposureRange.first.toFloat(),
+                        controller.exposureRange.last.toFloat()
+                    ),
+                    onValueChange = { controller.applyExposure(it.roundToInt()) },
+                    valueRange = controller.exposureRange.first.toFloat()..
+                        controller.exposureRange.last.toFloat(),
+                    steps = (controller.exposureRange.last - controller.exposureRange.first - 1)
+                        .coerceAtLeast(0),
+                    modifier = Modifier.height(32.dp)
+                )
+            }
 
             if (!controller.manualExposureSupported) {
                 Text(
@@ -587,6 +725,11 @@ private fun ProHeader(
             modifier = Modifier.width(56.dp)
         )
         if (autoEnabled) {
+            val autoBackground by animateColorAsState(
+                targetValue = if (auto) Accent else Color.White.copy(alpha = 0.14f),
+                animationSpec = tween(FADE_MS),
+                label = "autoBackground"
+            )
             Text(
                 text = "AUTO",
                 color = if (auto) Color.Black else Color.White.copy(alpha = 0.8f),
@@ -594,13 +737,19 @@ private fun ProHeader(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
-                    .background(if (auto) Accent else Color.White.copy(alpha = 0.14f))
+                    .background(autoBackground)
                     .clickable(enabled = !auto, onClick = onToggleAuto)
                     .padding(horizontal = 8.dp, vertical = 2.dp)
             )
         }
         Spacer(modifier = Modifier.weight(1f))
-        Text(text = value, color = Accent, fontSize = 12.sp)
+        Crossfade(
+            targetState = value,
+            animationSpec = tween(FADE_MS),
+            label = "proValue"
+        ) {
+            Text(text = it, color = Accent, fontSize = 12.sp)
+        }
     }
 }
 
@@ -611,18 +760,28 @@ private fun ProChip(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
-    Text(
-        text = text,
-        color = when {
+    val background by animateColorAsState(
+        targetValue = if (selected) Color.White else Color.White.copy(alpha = 0.12f),
+        animationSpec = tween(FADE_MS),
+        label = "chipBackground"
+    )
+    val textColor by animateColorAsState(
+        targetValue = when {
             !enabled -> Color.White.copy(alpha = 0.35f)
             selected -> Color.Black
             else -> Color.White.copy(alpha = 0.88f)
         },
+        animationSpec = tween(FADE_MS),
+        label = "chipText"
+    )
+    Text(
+        text = text,
+        color = textColor,
         fontSize = 11.sp,
         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         modifier = Modifier
             .clip(RoundedCornerShape(50))
-            .background(if (selected) Color.White else Color.White.copy(alpha = 0.12f))
+            .background(background)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp)
     )
@@ -663,21 +822,31 @@ private fun ModeChip(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
+    val background by animateColorAsState(
+        targetValue = if (selected) Color.White else Color.Transparent,
+        animationSpec = tween(FADE_MS),
+        label = "modeBackground"
+    )
+    val textColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color.White.copy(alpha = 0.35f)
+            selected -> Color.Black
+            else -> Color.White.copy(alpha = 0.85f)
+        },
+        animationSpec = tween(FADE_MS),
+        label = "modeText"
+    )
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
-            .background(if (selected) Color.White else Color.Transparent)
+            .background(background)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 22.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
-            color = when {
-                !enabled -> Color.White.copy(alpha = 0.35f)
-                selected -> Color.Black
-                else -> Color.White.copy(alpha = 0.85f)
-            },
+            color = textColor,
             fontSize = 14.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
         )
@@ -732,6 +901,11 @@ private fun ShutterButton(
         mode == CaptureMode.VIDEO -> Color(0xFFE5484D)
         else -> Color.White
     }
+    val animatedInner by animateColorAsState(
+        targetValue = innerColor,
+        animationSpec = tween(FADE_MS),
+        label = "shutterInner"
+    )
     Box(
         modifier = modifier
             .size(84.dp)
@@ -739,7 +913,7 @@ private fun ShutterButton(
             .border(4.dp, Color.White.copy(alpha = if (enabled) 1f else 0.5f), CircleShape)
             .padding(8.dp)
             .clip(CircleShape)
-            .background(innerColor.copy(alpha = if (enabled) 1f else 0.5f))
+            .background(animatedInner.copy(alpha = if (enabled) 1f else 0.5f))
             .clickable(enabled = enabled, onClick = onClick)
     )
 }

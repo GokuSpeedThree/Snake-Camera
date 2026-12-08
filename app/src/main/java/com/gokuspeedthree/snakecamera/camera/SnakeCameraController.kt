@@ -24,6 +24,8 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -47,9 +49,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.ln
+import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
@@ -74,8 +78,15 @@ data class LensOption(
 /** Diagonal of a 35mm frame, used to convert focal length to its full-frame equivalent. */
 private const val FULL_FRAME_DIAGONAL_MM = 43.266615f
 
+/** Lowest / highest colour temperature the white balance slider offers. */
+private const val MIN_KELVIN = 2000
+private const val MAX_KELVIN = 9000
+
 /**
  * Holds the CameraX use cases and exposes the camera state the Compose UI renders.
+ *
+ * Zoom is driven through a single target value plus a short, frame paced animation so that the
+ * preview follows the gesture continuously instead of stepping through HAL zoom jumps.
  */
 class SnakeCameraController(
     private val context: Context,
@@ -84,7 +95,9 @@ class SnakeCameraController(
     private val mainExecutor = ContextCompat.getMainExecutor(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private val preview = Preview.Builder().build()
+    private val preview = Preview.Builder()
+        .setResolutionSelector(fourByThree())
+        .build()
     private val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
 
     private var previewView: PreviewView? = null
@@ -92,16 +105,27 @@ class SnakeCameraController(
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
+    private var camera2Control: Camera2CameraControl? = null
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
     private var timerJob: Job? = null
+    private var zoomJob: Job? = null
     private var selectedPhysicalCameraId: String? = null
+
+    /** Zoom currently pushed to the sensor; always trails [zoomRatio] a little. */
+    private var appliedZoom = 1f
+    private var lastPushedZoom = 1f
+
+    /** Skips identical manual requests so slider drags do not flood the capture session. */
+    private var lastManualSignature: String? = null
 
     var lensFacing by mutableStateOf(CameraSelector.LENS_FACING_BACK)
         private set
     var flashMode by mutableIntStateOf(ImageCapture.FLASH_MODE_OFF)
         private set
+
+    /** Requested zoom. The UI reads this so the pill reacts instantly. */
     var zoomRatio by mutableFloatStateOf(1f)
         private set
     var minZoomRatio by mutableFloatStateOf(1f)
@@ -114,6 +138,7 @@ class SnakeCameraController(
         private set
     var selectedLensKey by mutableStateOf<String?>(null)
         private set
+
     /** 35mm-equivalent focal length of the selected lens at 1x. */
     var equivalentMm by mutableIntStateOf(24)
         private set
@@ -134,6 +159,7 @@ class SnakeCameraController(
     var lastCaptureThumbnail by mutableStateOf<Bitmap?>(null)
         private set
     var errorMessage by mutableStateOf<String?>(null)
+        private set
 
     // Pro mode
     var proEnabled by mutableStateOf(false)
@@ -144,11 +170,15 @@ class SnakeCameraController(
         private set
     var isoRange by mutableStateOf(100..3200)
         private set
+    var isoSupported by mutableStateOf(false)
+        private set
     var shutterManual by mutableStateOf(false)
         private set
     var shutterNs by mutableLongStateOf(16_666_667L)
         private set
     var shutterRange by mutableStateOf(1_000_000L..100_000_000L)
+        private set
+    var shutterSupported by mutableStateOf(false)
         private set
     var whiteBalanceAuto by mutableStateOf(true)
         private set
@@ -161,6 +191,10 @@ class SnakeCameraController(
 
     val zoomEquivalentMm: Int
         get() = (equivalentMm * zoomRatio).roundToInt().coerceAtLeast(1)
+
+    fun clearError() {
+        errorMessage = null
+    }
 
     /** Called from the PreviewView factory/update callback. Binds the camera once. */
     fun attachPreview(view: PreviewView) {
@@ -202,6 +236,7 @@ class SnakeCameraController(
     private fun bindUseCases(provider: ProcessCameraProvider) {
         val imageCaptureUseCase = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setResolutionSelector(fourByThree())
             .setFlashMode(flashMode)
             .build()
         val videoCaptureUseCase = VideoCapture.withOutput(buildRecorder())
@@ -210,7 +245,12 @@ class SnakeCameraController(
         videoCapture = videoCaptureUseCase
 
         previewView?.let { preview.setSurfaceProvider(it.surfaceProvider) }
-        provider.unbindAll()
+        camera2Control = null
+        lastManualSignature = null
+        try {
+            provider.unbindAll()
+        } catch (_: Exception) {
+        }
 
         camera = try {
             provider.bindToLifecycle(
@@ -243,10 +283,19 @@ class SnakeCameraController(
                 null
             }
         }
+
+        appliedZoom = 1f
+        lastPushedZoom = 1f
+        zoomRatio = 1f
         rebuildLenses(provider)
         syncCameraState()
         applyManualCaptureOptions()
     }
+
+    /** Preview and photos use the full sensor, which is 4:3 on the vast majority of phones. */
+    private fun fourByThree(): ResolutionSelector = ResolutionSelector.Builder()
+        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+        .build()
 
     /**
      * Lists the cameras behind the active facing. Logical cameras are listed first, then the
@@ -254,8 +303,13 @@ class SnakeCameraController(
      */
     private fun rebuildLenses(provider: ProcessCameraProvider) {
         val facing = lensFacing
-        val infos = provider.availableCameraInfos.filter { it.lensFacing == facing }
         val found = mutableListOf<LensOption>()
+
+        val infos = try {
+            provider.availableCameraInfos.filter { it.lensFacing == facing }
+        } catch (_: Exception) {
+            emptyList()
+        }
 
         infos.forEach { info ->
             val logicalMm = equivalentMm(info) ?: fallbackEquivalentMm(info)
@@ -297,18 +351,23 @@ class SnakeCameraController(
             ?: distinct.first().equivalentMm
         val labelled = distinct.map { lens ->
             val ratio = lens.equivalentMm.toFloat() / referenceMm
-            lens.copy(label = if (ratio > 0.95f && ratio < 1.05f) "1x" else String.format(Locale.US, "%.1fx", ratio))
+            lens.copy(
+                label = if (ratio > 0.95f && ratio < 1.05f) {
+                    "1x"
+                } else {
+                    String.format(Locale.US, "%.1fx", ratio)
+                }
+            )
         }
 
         lenses = labelled
         val selected = labelled.firstOrNull { it.key == selectedLensKey }
+            ?: labelled.firstOrNull { it.physicalCameraId == null && it.equivalentMm == referenceMm }
             ?: labelled.firstOrNull { it.physicalCameraId != null && it.equivalentMm == referenceMm }
             ?: labelled.first()
+        selectedLensKey = selected.key
         if (selectedPhysicalCameraId == null) {
-            selectedLensKey = selected.key
-            if (labelled.none { it.physicalCameraId == null }) {
-                selectedPhysicalCameraId = selected.physicalCameraId
-            }
+            selectedPhysicalCameraId = selected.physicalCameraId
         }
         equivalentMm = selected.equivalentMm
         rebuildZoomStops()
@@ -318,8 +377,10 @@ class SnakeCameraController(
         val referenceMm = lenses.firstOrNull { it.physicalCameraId == null }?.equivalentMm
             ?: equivalentMm
         val stops = linkedSetOf<Float>()
-        lenses.forEach { lens -> stops.add(lens.equivalentMm.toFloat() / referenceMm) }
-        listOf(2f, 3f, 5f).forEach { if (it <= maxZoomRatio + 0.01f) stops.add(it) }
+        lenses.forEach { lens ->
+            if (referenceMm > 0) stops.add(lens.equivalentMm.toFloat() / referenceMm)
+        }
+        listOf(2f, 3f, 5f, 10f).forEach { if (it <= maxZoomRatio + 0.01f) stops.add(it) }
         val filtered = stops
             .filter { it >= minZoomRatio - 0.01f && it <= maxZoomRatio + 0.01f }
             .map { it.coerceIn(minZoomRatio, maxZoomRatio) }
@@ -368,21 +429,37 @@ class SnakeCameraController(
         val boundCamera = camera ?: return
         val info = boundCamera.cameraInfo
 
-        hasFlashUnit = info.hasFlashUnit()
-        info.zoomState.value?.let { state ->
-            minZoomRatio = state.minZoomRatio
-            maxZoomRatio = state.maxZoomRatio
-            zoomRatio = state.zoomRatio
+        hasFlashUnit = try {
+            info.hasFlashUnit()
+        } catch (_: Exception) {
+            false
         }
-        val exposureState = info.exposureState
-        val compensationRange = exposureState.exposureCompensationRange
-        exposureRange = compensationRange.lower..compensationRange.upper
-        exposureIndex = exposureState.exposureCompensationIndex
+        try {
+            info.zoomState.value?.let { state ->
+                minZoomRatio = state.minZoomRatio
+                maxZoomRatio = state.maxZoomRatio
+            }
+        } catch (_: Exception) {
+        }
+        if (maxZoomRatio < minZoomRatio) maxZoomRatio = minZoomRatio
+
+        try {
+            val exposureState = info.exposureState
+            val compensationRange = exposureState.exposureCompensationRange
+            exposureRange = compensationRange.lower..compensationRange.upper
+            exposureIndex = exposureState.exposureCompensationIndex
+        } catch (_: Exception) {
+            exposureRange = 0..0
+            exposureIndex = 0
+        }
 
         syncManualCapabilities(info)
 
         if (hasFlashUnit && flashMode == ImageCapture.FLASH_MODE_ON) {
-            boundCamera.cameraControl.enableTorch(true)
+            try {
+                boundCamera.cameraControl.enableTorch(true)
+            } catch (_: Exception) {
+            }
         }
         rebuildZoomStops()
     }
@@ -391,8 +468,7 @@ class SnakeCameraController(
         val camera2 = try {
             Camera2CameraInfo.from(info)
         } catch (_: Exception) {
-            manualExposureSupported = false
-            manualWhiteBalanceSupported = false
+            resetManualCapabilities()
             return
         }
         val capabilities = try {
@@ -400,29 +476,55 @@ class SnakeCameraController(
         } catch (_: Exception) {
             null
         }
-        manualExposureSupported = capabilities?.contains(
+        val manualSensor = capabilities?.contains(
             CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
         ) == true
+        manualExposureSupported = manualSensor
         manualWhiteBalanceSupported = capabilities?.contains(
             CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING
         ) == true
 
+        // Guard against odd HAL values: a single value or an inverted range would break the sliders.
         try {
-            camera2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-                ?.let { range ->
-                    isoRange = range.lower..range.upper
-                    isoValue = isoValue.coerceIn(isoRange.first, isoRange.last)
-                }
+            val range = camera2
+                .getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            if (range != null && range.upper > range.lower && range.lower > 0 && manualSensor) {
+                isoRange = range.lower..range.upper
+                isoSupported = true
+                isoValue = isoValue.coerceIn(isoRange.first, isoRange.last)
+            } else {
+                isoSupported = false
+            }
         } catch (_: Exception) {
+            isoSupported = false
         }
         try {
-            camera2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-                ?.let { range ->
-                    shutterRange = range.lower..range.upper
-                    shutterNs = shutterNs.coerceIn(shutterRange.first, shutterRange.last)
-                }
+            val range = camera2
+                .getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            if (range != null && range.upper > range.lower && range.lower > 0 && manualSensor) {
+                shutterRange = range.lower..range.upper
+                shutterSupported = true
+                shutterNs = shutterNs.coerceIn(shutterRange.first, shutterRange.last)
+            } else {
+                shutterSupported = false
+            }
         } catch (_: Exception) {
+            shutterSupported = false
         }
+
+        if (!isoSupported) isoManual = false
+        if (!shutterSupported) shutterManual = false
+        if (!manualWhiteBalanceSupported) whiteBalanceAuto = true
+    }
+
+    private fun resetManualCapabilities() {
+        manualExposureSupported = false
+        manualWhiteBalanceSupported = false
+        isoSupported = false
+        shutterSupported = false
+        isoManual = false
+        shutterManual = false
+        whiteBalanceAuto = true
     }
 
     fun flipCamera() {
@@ -447,22 +549,67 @@ class SnakeCameraController(
             else -> ImageCapture.FLASH_MODE_OFF
         }
         imageCapture?.flashMode = flashMode
-        camera?.cameraControl?.enableTorch(flashMode == ImageCapture.FLASH_MODE_ON)
+        try {
+            camera?.cameraControl?.enableTorch(flashMode == ImageCapture.FLASH_MODE_ON)
+        } catch (_: Exception) {
+        }
     }
 
+    /** Requests a zoom level; the preview eases into it over a few frames. */
     fun applyZoom(ratio: Float) {
         val target = ratio.coerceIn(minZoomRatio, maxZoomRatio)
         zoomRatio = target
-        camera?.cameraControl?.setZoomRatio(target)
+        startZoomAnimation()
     }
 
     fun zoomBy(factor: Float) {
+        if (!factor.isFinite() || factor <= 0f) return
         applyZoom(zoomRatio * factor)
     }
 
-    /** Zoom pill drag: horizontal pixels mapped onto a log scale so every stop feels equal. */
-    fun zoomExponential(dx: Float) {
-        applyZoom(zoomRatio * exp(dx / 320f))
+    /**
+     * Zoom pill drag: [fraction] is the horizontal movement as a share of the pill width, so a
+     * full sweep across the pill travels the whole zoom range and the speed matches the finger.
+     */
+    fun zoomByDrag(fraction: Float) {
+        if (!fraction.isFinite() || fraction == 0f) return
+        val span = ln((maxZoomRatio / minZoomRatio).coerceAtLeast(1.0001f))
+        applyZoom(zoomRatio * exp(fraction * span))
+    }
+
+    /** Jumps to a preset, with the same easing used for gestures. */
+    fun stepZoom(stop: Float) {
+        applyZoom(stop)
+    }
+
+    /** Applies zoom smoothly, one small step per frame (~100ms to settle). */
+    private fun startZoomAnimation() {
+        if (zoomJob?.isActive == true) return
+        zoomJob = scope.launch {
+            while (isActive) {
+                val target = zoomRatio
+                val current = appliedZoom
+                val delta = target - current
+                if (abs(delta) <= max(0.002f, target * 0.002f)) {
+                    appliedZoom = target
+                    pushZoom(target)
+                    break
+                }
+                appliedZoom = current + delta * 0.4f
+                pushZoom(appliedZoom)
+                delay(16)
+            }
+            zoomJob = null
+        }
+    }
+
+    private fun pushZoom(value: Float) {
+        if (abs(value - lastPushedZoom) < lastPushedZoom * 0.002f) return
+        lastPushedZoom = value
+        try {
+            camera?.cameraControl?.setZoomRatio(value)
+        } catch (_: Exception) {
+        }
     }
 
     fun selectLens(lens: LensOption) {
@@ -472,13 +619,15 @@ class SnakeCameraController(
         selectedPhysicalCameraId = lens.physicalCameraId
         equivalentMm = lens.equivalentMm
         bindUseCases(provider)
-        applyZoom(1f)
     }
 
     fun applyExposure(index: Int) {
         val clamped = index.coerceIn(exposureRange.first, exposureRange.last)
         exposureIndex = clamped
-        camera?.cameraControl?.setExposureCompensationIndex(clamped)
+        try {
+            camera?.cameraControl?.setExposureCompensationIndex(clamped)
+        } catch (_: Exception) {
+        }
     }
 
     fun togglePro() {
@@ -492,6 +641,7 @@ class SnakeCameraController(
     }
 
     fun applyIso(value: Int) {
+        if (!isoSupported) return
         isoValue = value.coerceIn(isoRange.first, isoRange.last)
         isoManual = true
         applyManualCaptureOptions()
@@ -503,6 +653,7 @@ class SnakeCameraController(
     }
 
     fun applyShutter(nanoseconds: Long) {
+        if (!shutterSupported) return
         shutterNs = nanoseconds.coerceIn(shutterRange.first, shutterRange.last)
         shutterManual = true
         applyManualCaptureOptions()
@@ -514,7 +665,8 @@ class SnakeCameraController(
     }
 
     fun applyWhiteBalance(kelvin: Int) {
-        whiteBalanceKelvin = kelvin.coerceIn(2000, 9500)
+        if (!manualWhiteBalanceSupported) return
+        whiteBalanceKelvin = kelvin.coerceIn(MIN_KELVIN, MAX_KELVIN)
         whiteBalanceAuto = false
         applyManualCaptureOptions()
     }
@@ -527,71 +679,97 @@ class SnakeCameraController(
     /**
      * Pushes the manual ISO / shutter speed / white-balance capture request values onto the
      * running session. Android only allows them when the hardware advertises the matching
-     * capabilities, so anything unsupported is left alone.
+     * capabilities, so anything unsupported is left alone and every interop call is guarded:
+     * a HAL that rejects an option must not take the app down with it.
      */
     private fun applyManualCaptureOptions() {
         val boundCamera = camera ?: return
-        val control = try {
-            Camera2CameraControl.from(boundCamera.cameraControl)
+        val control = camera2Control ?: try {
+            Camera2CameraControl.from(boundCamera.cameraControl).also { camera2Control = it }
         } catch (_: Exception) {
-            return
-        }
+            null
+        } ?: return
 
-        val exposureManual = manualExposureSupported && (isoManual || shutterManual)
+        val exposureManual = (isoManual && isoSupported) || (shutterManual && shutterSupported)
         val whiteBalanceManual = manualWhiteBalanceSupported && !whiteBalanceAuto
         if (!exposureManual && !whiteBalanceManual) {
-            try {
-                control.clearCaptureRequestOptions()
-            } catch (_: Exception) {
+            if (lastManualSignature != null) {
+                lastManualSignature = null
+                try {
+                    control.clearCaptureRequestOptions()
+                } catch (_: Exception) {
+                }
             }
             return
         }
 
-        val builder = CaptureRequestOptions.Builder()
-        if (exposureManual) {
-            val iso = isoValue.coerceIn(isoRange.first, isoRange.last)
-            val shutter = shutterNs.coerceIn(shutterRange.first, shutterRange.last)
-            builder.setCaptureRequestOption(
-                CaptureRequest.CONTROL_AE_MODE,
-                CameraMetadata.CONTROL_AE_MODE_OFF
-            )
-            builder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
-            builder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, shutter)
+        val signature = buildString {
+            append(exposureManual).append('|')
+            append(if (isoManual && isoSupported) isoValue else -1).append('|')
+            append(if (shutterManual && shutterSupported) shutterNs else -1L).append('|')
+            append(whiteBalanceManual).append('|')
+            append(if (whiteBalanceManual) whiteBalanceKelvin else -1)
         }
-        if (whiteBalanceManual) {
-            builder.setCaptureRequestOption(
-                CaptureRequest.CONTROL_AWB_MODE,
-                CameraMetadata.CONTROL_AWB_MODE_OFF
-            )
-            builder.setCaptureRequestOption(
-                CaptureRequest.COLOR_CORRECTION_MODE,
-                CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
-            )
-            builder.setCaptureRequestOption(
-                CaptureRequest.COLOR_CORRECTION_TRANSFORM,
-                ColorSpaceTransform(
-                    intArrayOf(
-                        1, 0, 0,
-                        0, 1, 0,
-                        0, 0, 1
-                    )
-                )
-            )
-            builder.setCaptureRequestOption(
-                CaptureRequest.COLOR_CORRECTION_GAINS,
-                whiteBalanceGains(whiteBalanceKelvin)
-            )
-        }
+        if (signature == lastManualSignature) return
 
         try {
+            val builder = CaptureRequestOptions.Builder()
+            if (exposureManual) {
+                builder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    CameraMetadata.CONTROL_AE_MODE_OFF
+                )
+                if (isoManual && isoSupported) {
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.SENSOR_SENSITIVITY,
+                        isoValue.coerceIn(isoRange.first, isoRange.last)
+                    )
+                }
+                if (shutterManual && shutterSupported) {
+                    val shutter = shutterNs.coerceIn(shutterRange.first, shutterRange.last)
+                    builder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, shutter)
+                    // Some HALs refuse a manual exposure without an explicit frame duration.
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.SENSOR_FRAME_DURATION,
+                        shutter
+                    )
+                }
+            }
+            if (whiteBalanceManual) {
+                builder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AWB_MODE,
+                    CameraMetadata.CONTROL_AWB_MODE_OFF
+                )
+                builder.setCaptureRequestOption(
+                    CaptureRequest.COLOR_CORRECTION_MODE,
+                    CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
+                )
+                builder.setCaptureRequestOption(
+                    CaptureRequest.COLOR_CORRECTION_TRANSFORM,
+                    ColorSpaceTransform(
+                        intArrayOf(
+                            1, 0, 0,
+                            0, 1, 0,
+                            0, 0, 1
+                        )
+                    )
+                )
+                builder.setCaptureRequestOption(
+                    CaptureRequest.COLOR_CORRECTION_GAINS,
+                    whiteBalanceGains(whiteBalanceKelvin)
+                )
+            }
             control.setCaptureRequestOptions(builder.build())
-        } catch (_: Exception) {
+            lastManualSignature = signature
+        } catch (exception: Exception) {
+            lastManualSignature = null
+            errorMessage = "Manual controls are not available here"
         }
     }
 
     /** Approximates the R/B channel gains needed to shoot a grey card lit at [kelvin]. */
     private fun whiteBalanceGains(kelvin: Int): RggbChannelVector {
-        val temperature = kelvin.coerceIn(2000, 9500) / 100f
+        val temperature = kelvin.coerceIn(MIN_KELVIN, MAX_KELVIN) / 100f
         val red: Float
         val green: Float
         val blue: Float
@@ -599,7 +777,7 @@ class SnakeCameraController(
             red = 255f
             green = 99.4708025861f * ln(temperature) - 161.1195681661f
             blue = if (temperature <= 19f) {
-                0f
+                1f
             } else {
                 138.5177312231f * ln(temperature - 10f) - 305.0447927307f
             }
@@ -608,23 +786,26 @@ class SnakeCameraController(
             green = 288.1221695283f * (temperature - 60f).pow(-0.0755148492f)
             blue = 255f
         }
-        val r = (red.coerceIn(1f, 255f)) / 255f
-        val g = (green.coerceIn(1f, 255f)) / 255f
-        val b = (blue.coerceIn(1f, 255f)) / 255f
-        val redGain = (g / r).coerceIn(0.25f, 4f)
-        val blueGain = (g / b).coerceIn(0.25f, 4f)
+        val r = red.coerceIn(1f, 255f) / 255f
+        val g = green.coerceIn(1f, 255f) / 255f
+        val b = blue.coerceIn(1f, 255f) / 255f
+        val redGain = (g / r.coerceAtLeast(0.0001f)).coerceIn(0.25f, 4f)
+        val blueGain = (g / b.coerceAtLeast(0.0001f)).coerceIn(0.25f, 4f)
         return RggbChannelVector(redGain, 1f, 1f, blueGain)
     }
 
     /** Tap-to-focus with auto exposure, in PreviewView pixels. */
     fun focus(x: Float, y: Float) {
         val view = previewView ?: return
-        val point = view.meteringPointFactory.createPoint(x, y)
-        val action = FocusMeteringAction.Builder(
-            point,
-            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-        ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
-        camera?.cameraControl?.startFocusAndMetering(action)
+        try {
+            val point = view.meteringPointFactory.createPoint(x, y)
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+            camera?.cameraControl?.startFocusAndMetering(action)
+        } catch (_: Exception) {
+        }
     }
 
     fun takePhoto() {
@@ -685,11 +866,11 @@ class SnakeCameraController(
             context.contentResolver,
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         ).setContentValues(values).build()
-        val pending = capture.output.prepareRecording(context, options).apply {
-            if (audioEnabled) withAudioEnabled()
-        }
 
         try {
+            val pending = capture.output.prepareRecording(context, options).apply {
+                if (audioEnabled) withAudioEnabled()
+            }
             recording = pending.start(mainExecutor) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
@@ -722,7 +903,10 @@ class SnakeCameraController(
     }
 
     fun stopRecording() {
-        recording?.stop()
+        try {
+            recording?.stop()
+        } catch (_: Exception) {
+        }
         recording = null
         stopTimer()
         isRecording = false
@@ -746,13 +930,18 @@ class SnakeCameraController(
 
     fun release() {
         stopTimer()
+        zoomJob?.cancel()
+        zoomJob = null
         try {
             if (isRecording) recording?.stop()
         } catch (_: Exception) {
         }
         recording = null
         isRecording = false
-        cameraProvider?.unbindAll()
+        try {
+            cameraProvider?.unbindAll()
+        } catch (_: Exception) {
+        }
         scope.cancel()
     }
 
