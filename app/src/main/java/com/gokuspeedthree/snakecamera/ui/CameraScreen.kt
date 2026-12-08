@@ -9,6 +9,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -19,13 +20,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.FlashAuto
@@ -59,14 +63,38 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.gokuspeedthree.snakecamera.camera.CaptureMode
 import com.gokuspeedthree.snakecamera.camera.SnakeCameraController
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 private val Accent = Color(0xFF7BE495)
+
+private fun zoomValueLabel(ratio: Float, mm: Int): String =
+    String.format(Locale.US, "%.1fx (%dmm)", ratio, mm)
+
+private fun zoomStopLabel(ratio: Float): String {
+    val rounded = ratio.roundToInt()
+    return if (abs(ratio - rounded) < 0.06f) {
+        "${rounded}x"
+    } else {
+        String.format(Locale.US, "%.1fx", ratio)
+    }
+}
+
+private fun shutterValueLabel(nanoseconds: Long): String {
+    if (nanoseconds >= 1_000_000_000L) {
+        return String.format(Locale.US, "%.1fs", nanoseconds / 1_000_000_000.0)
+    }
+    return "1/${(1_000_000_000.0 / nanoseconds.toDouble()).roundToInt()}"
+}
 
 @Composable
 fun CameraScreen(audioEnabled: Boolean) {
@@ -145,15 +173,33 @@ fun CameraScreen(audioEnabled: Boolean) {
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .padding(horizontal = 12.dp)
                 .padding(bottom = 20.dp)
         ) {
+            AnimatedVisibility(
+                visible = controller.proEnabled,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                ProPanel(controller = controller)
+            }
+
+            if (!controller.isRecording) {
+                Spacer(modifier = Modifier.height(10.dp))
+                ZoomPill(
+                    controller = controller,
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
             ModeSelector(
                 mode = mode,
                 enabled = !controller.isRecording,
                 onSelect = { mode = it },
                 modifier = Modifier.align(Alignment.CenterHorizontally)
             )
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
             BottomBar(
                 controller = controller,
                 mode = mode,
@@ -201,14 +247,35 @@ private fun TopControls(
             onClick = { controller.cycleFlash() }
         )
 
-        if (controller.isRecording) {
-            RecordingTimer(seconds = controller.recordingSeconds)
-        } else {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = if (controller.lensFacing == androidx.camera.core.CameraSelector.LENS_FACING_FRONT) "Front" else "Back",
-                color = Color.White.copy(alpha = 0.85f),
-                fontSize = 13.sp
+                text = "PRO",
+                color = if (controller.proEnabled) Color.Black else Color.White.copy(alpha = 0.85f),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (controller.proEnabled) Accent else Color.Black.copy(alpha = 0.45f)
+                    )
+                    .border(
+                        1.dp,
+                        Color.White.copy(alpha = 0.35f),
+                        RoundedCornerShape(50)
+                    )
+                    .clickable { controller.togglePro() }
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
             )
+            Spacer(modifier = Modifier.width(10.dp))
+            if (controller.isRecording) {
+                RecordingTimer(seconds = controller.recordingSeconds)
+            } else {
+                Text(
+                    text = if (controller.lensFacing == CameraSelector.LENS_FACING_FRONT) "Front" else "Back",
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 13.sp
+                )
+            }
         }
 
         RoundIconButton(
@@ -258,7 +325,7 @@ private fun AdjustmentsPanel(controller: SnakeCameraController) {
 
             SliderRow(
                 label = "Zoom",
-                valueLabel = String.format(Locale.US, "%.1fx", controller.zoomRatio)
+                valueLabel = zoomValueLabel(controller.zoomRatio, controller.zoomEquivalentMm)
             ) {
                 if (controller.maxZoomRatio > controller.minZoomRatio) {
                     Slider(
@@ -289,6 +356,276 @@ private fun SliderRow(
         Text(text = valueLabel, color = Accent, fontSize = 13.sp)
     }
     content()
+}
+
+/**
+ * Samsung style zoom pill: tap a stop or drag sideways for continuous zoom. The value chip
+ * always shows the equivalent focal length next to the ratio, e.g. "1.0x (24mm)".
+ */
+@Composable
+private fun ZoomPill(
+    controller: SnakeCameraController,
+    modifier: Modifier = Modifier
+) {
+    var dragging by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = zoomValueLabel(controller.zoomRatio, controller.zoomEquivalentMm),
+            color = if (dragging) Accent else Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(Color.Black.copy(alpha = 0.45f))
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(Color.Black.copy(alpha = 0.38f))
+                .pointerInput(controller) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { dragging = true },
+                        onDragEnd = { dragging = false },
+                        onDragCancel = { dragging = false }
+                    ) { change, dragAmount ->
+                        change.consume()
+                        controller.zoomExponential(dragAmount)
+                    }
+                }
+                .padding(horizontal = 6.dp, vertical = 5.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                controller.zoomStops.forEach { stop ->
+                    val selected = abs(controller.zoomRatio - stop) < 0.06f
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (selected) Color.White else Color.Transparent)
+                            .clickable { controller.applyZoom(stop) }
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = zoomStopLabel(stop),
+                            color = if (selected) Color.Black else Color.White.copy(alpha = 0.92f),
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Pro controls: physical lens, white balance, ISO and shutter speed. */
+@Composable
+private fun ProPanel(controller: SnakeCameraController) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = Color.Black.copy(alpha = 0.62f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .heightIn(max = 268.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            // Lens switching
+            ProHeader(
+                label = "LENS",
+                value = if (controller.lenses.isEmpty()) "--" else "${controller.equivalentMm}mm",
+                auto = false,
+                autoEnabled = false,
+                onToggleAuto = {}
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                controller.lenses.forEach { lens ->
+                    ProChip(
+                        text = lens.label,
+                        selected = lens.key == controller.selectedLensKey,
+                        enabled = !controller.isRecording,
+                        onClick = { controller.selectLens(lens) }
+                    )
+                }
+                if (controller.lenses.isEmpty()) {
+                    Text(
+                        text = "No lenses reported",
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontSize = 11.sp
+                    )
+                }
+            }
+
+            // White balance
+            ProHeader(
+                label = "WB",
+                value = if (controller.whiteBalanceAuto) {
+                    "Auto"
+                } else {
+                    "${controller.whiteBalanceKelvin}K"
+                },
+                auto = controller.whiteBalanceAuto,
+                autoEnabled = controller.manualWhiteBalanceSupported,
+                onToggleAuto = { controller.setWhiteBalanceAuto() }
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(2700, 4000, 5500, 6500).forEach { kelvin ->
+                    ProChip(
+                        text = "${kelvin}K",
+                        selected = !controller.whiteBalanceAuto &&
+                            controller.whiteBalanceKelvin == kelvin,
+                        enabled = controller.manualWhiteBalanceSupported,
+                        onClick = { controller.applyWhiteBalance(kelvin) }
+                    )
+                }
+            }
+            Slider(
+                value = controller.whiteBalanceKelvin.toFloat(),
+                onValueChange = { controller.applyWhiteBalance(it.roundToInt()) },
+                valueRange = 2000f..9000f,
+                enabled = controller.manualWhiteBalanceSupported,
+                modifier = Modifier.height(32.dp)
+            )
+
+            // ISO
+            ProHeader(
+                label = "ISO",
+                value = if (controller.isoManual) controller.isoValue.toString() else "Auto",
+                auto = !controller.isoManual,
+                autoEnabled = controller.manualExposureSupported,
+                onToggleAuto = { controller.setIsoAuto() }
+            )
+            Slider(
+                value = controller.isoValue.toFloat().coerceIn(
+                    controller.isoRange.first.toFloat(),
+                    controller.isoRange.last.toFloat()
+                ),
+                onValueChange = { controller.applyIso(it.roundToInt()) },
+                valueRange = controller.isoRange.first.toFloat()..controller.isoRange.last.toFloat(),
+                enabled = controller.manualExposureSupported,
+                modifier = Modifier.height(32.dp)
+            )
+
+            // Shutter speed
+            ProHeader(
+                label = "SPEED",
+                value = if (controller.shutterManual) {
+                    shutterValueLabel(controller.shutterNs)
+                } else {
+                    "Auto"
+                },
+                auto = !controller.shutterManual,
+                autoEnabled = controller.manualExposureSupported,
+                onToggleAuto = { controller.setShutterAuto() }
+            )
+            val minNs = controller.shutterRange.first.toDouble().coerceAtLeast(1.0)
+            val maxNs = controller.shutterRange.last.toDouble().coerceAtLeast(minNs + 1.0)
+            val fraction = (ln(controller.shutterNs.toDouble() / minNs) / ln(maxNs / minNs))
+                .toFloat()
+                .coerceIn(0f, 1f)
+            Slider(
+                value = fraction,
+                onValueChange = { percent ->
+                    val nanoseconds =
+                        minNs * (maxNs / minNs).pow(percent.toDouble())
+                    controller.applyShutter(nanoseconds.toLong())
+                },
+                valueRange = 0f..1f,
+                enabled = controller.manualExposureSupported,
+                modifier = Modifier.height(32.dp)
+            )
+
+            if (!controller.manualExposureSupported) {
+                Text(
+                    text = "This camera does not expose manual ISO or shutter speed.",
+                    color = Color.White.copy(alpha = 0.55f),
+                    fontSize = 10.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProHeader(
+    label: String,
+    value: String,
+    auto: Boolean,
+    autoEnabled: Boolean,
+    onToggleAuto: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = Color.White.copy(alpha = 0.9f),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.width(56.dp)
+        )
+        if (autoEnabled) {
+            Text(
+                text = "AUTO",
+                color = if (auto) Color.Black else Color.White.copy(alpha = 0.8f),
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(if (auto) Accent else Color.White.copy(alpha = 0.14f))
+                    .clickable(enabled = !auto, onClick = onToggleAuto)
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+            )
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        Text(text = value, color = Accent, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun ProChip(
+    text: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Text(
+        text = text,
+        color = when {
+            !enabled -> Color.White.copy(alpha = 0.35f)
+            selected -> Color.Black
+            else -> Color.White.copy(alpha = 0.88f)
+        },
+        fontSize = 11.sp,
+        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) Color.White else Color.White.copy(alpha = 0.12f))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+    )
 }
 
 @Composable
@@ -357,7 +694,7 @@ private fun BottomBar(
         modifier = Modifier
             .fillMaxWidth()
             .height(96.dp)
-            .padding(horizontal = 28.dp)
+            .padding(horizontal = 16.dp)
     ) {
         Thumbnail(
             thumbnail = controller.lastCaptureThumbnail,
